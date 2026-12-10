@@ -1,23 +1,19 @@
+// CHANGED: replaced token-based email verification/reset columns with OTP columns (EmailOtp*).
 using System;
 using System.Collections.Generic;
 
 using DAL.Models.Entities.Enums;
+using Microsoft.AspNetCore.Identity;
 
 namespace DAL.Models.Entities;
 
-public partial class User
+public partial class User : IdentityUser<int>
 {
-    public int UserId { get; set; }
-
     public int RoleId { get; set; }
 
     public string FullName { get; set; } = null!;
 
-    public string Email { get; set; } = null!;
-
     public string? Phone { get; set; }
-
-    public string PasswordHash { get; set; } = null!;
 
     public string? Bio { get; set; }
 
@@ -147,8 +143,15 @@ public partial class User
 
     public virtual ICollection<Zone> Zones { get; set; } = new List<Zone>();
 
-    public string? PasswordResetToken { get; set; }
-    public DateTime? PasswordResetExpiresAt { get; set; }
-    public string? EmailVerificationToken { get; set; }
     public DateTime? EmailVerifiedAt { get; set; }
+
+    public string? EmailOtpHash { get; set; }
+
+    public DateTime? EmailOtpExpiresAt { get; set; }
+
+    public string? EmailOtpPurpose { get; set; }
+
+    public int EmailOtpAttempts { get; set; }
+
+    public DateTime? EmailOtpLastSentAt { get; set; }
 }

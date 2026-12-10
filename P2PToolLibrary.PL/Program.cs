@@ -1,5 +1,9 @@
+// CHANGED: Email options + SMTP sender + OTP service DI; RequireConfirmedEmail enabled.
 using System;
+using BLL.Options;
 using DAL.Data;
+using DAL.Models.Entities;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Razor;
 using Microsoft.EntityFrameworkCore;
 
@@ -16,7 +20,6 @@ builder.Services.Configure<RazorViewEngineOptions>(options =>
     options.ViewLocationFormats.Add("/Views/Shared/{0}.cshtml");
 });
 
-builder.Services.AddMemoryCache();
 builder.Services.AddSignalR();
 
 // rate limiting: strict on auth endpoints, relaxed global
@@ -59,20 +62,50 @@ builder.Services.AddScoped<BLL.Interfaces.IZoneService, BLL.Services.ZoneService
 builder.Services.AddScoped<BLL.Interfaces.IDamageReportService, BLL.Services.DamageReportService>();
 builder.Services.AddScoped<BLL.Interfaces.IClaimService, BLL.Services.ClaimService>();
 builder.Services.AddScoped<BLL.Interfaces.IAdminService, BLL.Services.AdminService>();
+builder.Services.AddScoped<BLL.Interfaces.IEmailOtpService, BLL.Services.EmailOtpService>();
+builder.Services.Configure<EmailOptions>(builder.Configuration.GetSection("Email"));
+builder.Services.AddScoped<BLL.Interfaces.IEmailSender, BLL.Services.SmtpEmailSender>();
 
 builder.Services.AddHostedService<BLL.Jobs.BookingLifecycleJob>();
 builder.Services.AddHostedService<BLL.Jobs.DebtEscalationJob>();
 builder.Services.AddHostedService<BLL.Jobs.LateReturnJob>();
 
-builder.Services
-    .AddAuthentication(Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationDefaults.AuthenticationScheme)
-    .AddCookie(options =>
+builder.Services.AddIdentityCore<User>(o =>
+{
+    o.User.RequireUniqueEmail = true;
+    o.Password.RequiredLength = 6;
+    o.Password.RequireNonAlphanumeric = true;
+    o.Password.RequireDigit = true;
+    o.Password.RequireUppercase = true;
+    o.Password.RequireLowercase = true;
+    o.SignIn.RequireConfirmedEmail = true;
+    o.Lockout.MaxFailedAccessAttempts = 5;
+    o.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(15);
+})
+.AddRoles<Role>()
+.AddEntityFrameworkStores<AppDbContext>()
+.AddSignInManager()
+.AddDefaultTokenProviders();
+
+builder.Services.AddAuthentication(IdentityConstants.ApplicationScheme)
+    .AddCookie(IdentityConstants.ApplicationScheme, options =>
     {
         options.LoginPath = "/Home/Login";
         options.AccessDeniedPath = "/Home/Login";
         options.ExpireTimeSpan = TimeSpan.FromDays(14);
         options.SlidingExpiration = true;
-    });
+        options.Events.OnValidatePrincipal = SecurityStampValidator.ValidatePrincipalAsync;
+    })
+    .AddCookie(IdentityConstants.ExternalScheme)
+    .AddCookie(IdentityConstants.TwoFactorUserIdScheme)
+    .AddCookie(IdentityConstants.TwoFactorRememberMeScheme);
+
+builder.Services.Configure<SecurityStampValidatorOptions>(options =>
+{
+    // Demo setting. The default is 30 minutes; production keeps the
+    // default because every validation hits the database.
+    options.ValidationInterval = TimeSpan.FromSeconds(30);
+});
 
 builder.Services.AddAuthorization();
 

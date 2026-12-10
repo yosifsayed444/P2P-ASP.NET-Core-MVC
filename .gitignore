@@ -12,6 +12,6 @@ obj/
 logs/
 
 # User-uploaded files
-wwwroot/uploads/
+**/wwwroot/uploads/
 .freebuff/
 .vs/

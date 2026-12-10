@@ -13,7 +13,7 @@ public class ToolService : IToolService
 
     public async Task<Tool?> GetToolForBrowseAsync(int toolId) =>
         await _db.Tools.Include(t => t.Category).Include(t => t.Zone).Include(t => t.OwnerUser)
-            .FirstOrDefaultAsync(t => t.ToolId == toolId && t.IsActive);
+            .FirstOrDefaultAsync(t => t.ToolId == toolId && t.IsActive && t.Status == ToolStatusEnum.Available);
 
     public async Task<Tool?> GetAnyToolWithCategoryAsync(int toolId) =>
         await _db.Tools.Include(t => t.Category)
@@ -25,7 +25,7 @@ public class ToolService : IToolService
     public async Task<List<Tool>> GetFeaturedAsync(int take = 8) =>
         await _db.Tools
             .Include(t => t.Category).Include(t => t.Zone).Include(t => t.OwnerUser)
-            .Where(t => t.IsActive)
+            .Where(t => t.IsActive && t.Status == ToolStatusEnum.Available)
             .OrderByDescending(t => t.RatingAverage)
             .ThenByDescending(t => t.TotalRentals)
             .Take(take)
@@ -34,7 +34,7 @@ public class ToolService : IToolService
     public async Task<List<Tool>> GetPublicToolsByOwnerAsync(int ownerId) =>
         await _db.Tools
             .Include(t => t.Category).Include(t => t.Zone)
-            .Where(t => t.OwnerUserId == ownerId && t.IsActive)
+            .Where(t => t.OwnerUserId == ownerId && t.IsActive && t.Status == ToolStatusEnum.Available)
             .OrderByDescending(t => t.RatingAverage)
             .ToListAsync();
 
@@ -42,7 +42,7 @@ public class ToolService : IToolService
     {
         var query = _db.Tools
             .Include(t => t.Category).Include(t => t.Zone).Include(t => t.OwnerUser)
-            .Where(t => t.IsActive).AsQueryable();
+            .Where(t => t.IsActive && t.Status == ToolStatusEnum.Available).AsQueryable();
 
         if (!string.IsNullOrWhiteSpace(f.Search))
         {
@@ -145,6 +145,7 @@ public class ToolService : IToolService
             {
                 OwnerUserId = ownerId,
                 Status = ToolStatusEnum.PendingApproval,
+                IsActive = true,
                 CreatedAt = DateTime.UtcNow,
                 UpdatedAt = DateTime.UtcNow,
             };

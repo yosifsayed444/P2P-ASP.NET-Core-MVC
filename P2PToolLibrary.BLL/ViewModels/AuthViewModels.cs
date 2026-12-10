@@ -1,3 +1,4 @@
+// CHANGED: added ConfirmEmailViewModel and ResetWithCodeViewModel for the OTP flow; removed token-based ResetPasswordViewModel.
 using System.ComponentModel.DataAnnotations;
 
 namespace BLL.ViewModels;
@@ -20,7 +21,8 @@ public class RegisterViewModel
     [Required, StringLength(200)]
     public string FullName { get; set; } = string.Empty;
 
-    [Phone]
+    [RegularExpression(@"^(?:\+?20|0020|0)?1[0125]\d{8}$",
+        ErrorMessage = "Enter a valid Egyptian mobile number, like 01012345678.")]
     public string? Phone { get; set; }
 
     [Required, EmailAddress]
@@ -38,14 +40,23 @@ public class RegisterViewModel
     public bool AgreeToTerms { get; set; }
 }
 
-public class ResetPasswordViewModel
+public class ConfirmEmailViewModel
 {
-    [Required]
-    public string Token { get; set; } = string.Empty;
+    [Required, StringLength(6, MinimumLength = 6)]
+    public string Code { get; set; } = string.Empty;
+}
 
-    [Required, MinLength(8), DataType(DataType.Password)]
-    public string Password { get; set; } = string.Empty;
+public class ResetWithCodeViewModel
+{
+    [Required, EmailAddress]
+    public string Email { get; set; } = string.Empty;
 
-    [Required, Compare(nameof(Password)), DataType(DataType.Password)]
+    [Required, StringLength(6, MinimumLength = 6)]
+    public string Code { get; set; } = string.Empty;
+
+    [Required, MinLength(6), DataType(DataType.Password)]
+    public string NewPassword { get; set; } = string.Empty;
+
+    [Required, Compare(nameof(NewPassword)), DataType(DataType.Password)]
     public string ConfirmPassword { get; set; } = string.Empty;
 }

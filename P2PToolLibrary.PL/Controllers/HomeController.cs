@@ -1,33 +1,33 @@
+// CHANGED: email OTP flows — register confirms by code, password reset by code with resend; token actions removed; EmailVerifiedAt set on confirm.
 using DAL.Data;
 using DAL.Models.Entities;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using BLL.ViewModels;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using BLL.Interfaces;
-using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.RateLimiting;
-using Microsoft.Extensions.Caching.Memory;
 
 namespace PL.Controllers;
 
 public class HomeController : Controller
 {
-    private const int MaxAttempts = 5;
-    private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(15);
-
     private readonly IAuthService _auth;
     private readonly IToolService _tools;
     private readonly ICategoryService _categories;
     private readonly IZoneService _zones;
     private readonly IUserService _users;
     private readonly IReportService _reports;
-    private readonly IMemoryCache _cache;
+    private readonly IAdminService _admin;
+    private readonly SignInManager<User> _signInManager;
+    private readonly UserManager<User> _userManager;
+    private readonly IEmailOtpService _otp;
 
     public HomeController(IAuthService auth, IToolService tools, ICategoryService categories,
-        IZoneService zones, IUserService users, IReportService reports, IMemoryCache cache)
+        IZoneService zones, IUserService users, IReportService reports, IAdminService admin,
+        SignInManager<User> signInManager, UserManager<User> userManager, IEmailOtpService otp)
     {
         _auth = auth;
         _tools = tools;
@@ -35,7 +35,10 @@ public class HomeController : Controller
         _zones = zones;
         _users = users;
         _reports = reports;
-        _cache = cache;
+        _admin = admin;
+        _signInManager = signInManager;
+        _userManager = userManager;
+        _otp = otp;
     }
 
 public async Task<IActionResult> Index()
@@ -130,6 +133,7 @@ public async Task<IActionResult> Tools(BrowseToolsViewModel f)
         f.TotalPages = (int)Math.Ceiling(total / (double)pageSize);
         f.Categories = await _categories.GetAllAsync();
         f.Zones = await _zones.GetAllAsync();
+        ViewBag.DepositPercentage = (await _admin.GetSettingsAsync()).DefaultDepositPercentage;
         return View(f);
     }
 
@@ -139,6 +143,7 @@ public async Task<IActionResult> Details(int id)
         var isOwner = uid is not null && int.Parse(uid) == await _tools.GetOwnerUserIdAsync(id);
         var vm = await _tools.GetDetailsViewModelAsync(id, isOwner);
         if (vm is null) return NotFound();
+        ViewBag.DepositPercentage = (await _admin.GetSettingsAsync()).DefaultDepositPercentage;
         return View(vm);
     }
 
@@ -167,47 +172,43 @@ public async Task<IActionResult> Login(LoginViewModel model)
     {
         if (!ModelState.IsValid) return View(model);
 
-        if (IsLockedOut(model.Email))
+        var user = await _userManager.FindByEmailAsync(model.Email);
+        if (user is null || !user.IsActive)
+        {
+            ModelState.AddModelError(string.Empty, "Invalid email or password.");
+            return View(model);
+        }
+        var result = await _signInManager.PasswordSignInAsync(user, model.Password, model.RememberMe, lockoutOnFailure: true);
+        if (result.IsLockedOut)
         {
             ModelState.AddModelError(string.Empty, "Too many failed attempts. Please try again in 15 minutes.");
             return View(model);
         }
-
-        var user = await _auth.ValidateCredentialsAsync(model.Email, model.Password);
-        if (user is null)
+        if (result.IsNotAllowed)
         {
-            RecordFailure(model.Email);
+            ModelState.AddModelError(string.Empty,
+                "Please confirm your email address. Check your inbox for the code.");
+            TempData["ShowResendConfirm"] = true;
+            return View(model);
+        }
+        if (!result.Succeeded)
+        {
             ModelState.AddModelError(string.Empty, "Invalid email or password.");
             return View(model);
         }
 
-        ClearAttempts(model.Email);
-
-        var claims = new[]
-        {
-            new Claim(ClaimTypes.NameIdentifier, user.UserId.ToString()),
-            new Claim(ClaimTypes.Name, user.FullName),
-            new Claim(ClaimTypes.Email, user.Email),
-            new Claim(ClaimTypes.Role, user.Role?.Name ?? "Member"),
-        };
-        var identity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
-
-        await HttpContext.SignInAsync(
-            new ClaimsPrincipal(identity),
-            new AuthenticationProperties { IsPersistent = model.RememberMe });
-
-        await _auth.TouchLastActiveAsync(user.UserId);
+        await _auth.TouchLastActiveAsync(user.Id);
 
         if (!string.IsNullOrEmpty(model.ReturnUrl) && Url.IsLocalUrl(model.ReturnUrl))
             return LocalRedirect(model.ReturnUrl);
 
         // role-based landing
-        var roleName = user.Role?.Name ?? "Member";
+        var roles = await _userManager.GetRolesAsync(user);
+        var roleName = roles.FirstOrDefault() ?? "Member";
         return roleName switch
         {
             "Admin" => RedirectToAction("Index", "Admin"),
             "Librarian" => RedirectToAction("Index", "Library"),
-            "Technician" => RedirectToAction("Index", "Home"),
             _ => RedirectToAction("Index", "Member"),
         };
     }
@@ -233,112 +234,201 @@ public async Task<IActionResult> Register(RegisterViewModel model)
 
         if (!ModelState.IsValid) return View(model);
 
-        var error = await _auth.RegisterAsync(
+        var result = await _auth.RegisterAsync(
             model.FullName, model.Phone, model.Email, model.Password, model.ReferralCode);
 
-        if (error is not null)
+        if (!result.Success)
         {
-            ModelState.AddModelError(string.Empty, error);
+            ModelState.AddModelError(string.Empty, result.Error!);
             return View(model);
         }
 
-        // DEV-ONLY: surface the verification link until SMTP is configured
-        var newUser = await _auth.FindByEmailAsync(model.Email);
-        if (newUser?.EmailVerificationToken is not null)
-            TempData["DevVerifyLink"] = Url.Action("VerifyEmail", "Home",
-                new { token = newUser.EmailVerificationToken }, Request.Scheme);
+        var newUser = await _userManager.FindByEmailAsync(model.Email);
+        if (newUser is not null)
+        {
+            TempData["PendingConfirmUserId"] = newUser.Id;
+            if (!result.ConfirmationEmailSent)
+                TempData["ConfirmEmailSendFailed"] = true;
+        }
 
-        TempData["Success"] = "Account created! Please log in.";
-        return RedirectToAction(nameof(Login));
+        return RedirectToAction(nameof(ConfirmEmail));
     }
 
-    /* ---------------- Password reset (dev-mode links; wire SMTP for prod) ---------------- */
+    /* ---------------- Email confirmation (OTP) ---------------- */
 
-[HttpGet]
+    private async Task<User?> LoadPendingConfirmUserAsync()
+    {
+        if (TempData["PendingConfirmUserId"] is not int id) return null;
+        return await _userManager.FindByIdAsync(id.ToString());
+    }
+
+    [EnableRateLimiting("auth")]
+    [HttpGet]
+    public IActionResult ConfirmEmail()
+    {
+        if (TempData.Peek("PendingConfirmUserId") is null)
+            return RedirectToAction(nameof(Login));
+        ViewBag.SendFailed = TempData["ConfirmEmailSendFailed"] is true;
+        return View(new ConfirmEmailViewModel());
+    }
+
+    [EnableRateLimiting("auth")]
+    [HttpPost, ValidateAntiForgeryToken]
+    public async Task<IActionResult> ConfirmEmail(ConfirmEmailViewModel m)
+    {
+        var user = await LoadPendingConfirmUserAsync();
+        if (user is null)
+        {
+            TempData.Remove("PendingConfirmUserId");
+            return RedirectToAction(nameof(Login));
+        }
+        if (user.EmailConfirmed)
+        {
+            TempData.Remove("PendingConfirmUserId");
+            TempData["Success"] = "Your email is already confirmed. You can log in.";
+            return RedirectToAction(nameof(Login));
+        }
+
+        var result = await _otp.VerifyAsync(user, "confirm", m.Code);
+        if (result == OtpVerifyResult.Valid)
+        {
+            user.EmailConfirmed = true;
+            user.EmailVerifiedAt = DateTime.UtcNow;
+            await _userManager.UpdateAsync(user);
+            await _signInManager.SignInAsync(user, isPersistent: false);
+            TempData.Remove("PendingConfirmUserId");
+
+            var roles = await _userManager.GetRolesAsync(user);
+            var roleName = roles.FirstOrDefault() ?? "Member";
+            return roleName switch
+            {
+                "Admin" => RedirectToAction("Index", "Admin"),
+                "Librarian" => RedirectToAction("Index", "Library"),
+                _ => RedirectToAction("Index", "Member"),
+            };
+        }
+
+        ModelState.AddModelError(string.Empty, result switch
+        {
+            OtpVerifyResult.Expired => "That code has expired. Press Resend to get a new one.",
+            OtpVerifyResult.Invalid => "That code is not correct.",
+            OtpVerifyResult.TooManyAttempts => "Too many attempts. Press Resend to get a new code.",
+            _ => "There is no active code. Press Resend to get one.",
+        });
+        TempData.Keep("PendingConfirmUserId");
+        return View(m);
+    }
+
+    [EnableRateLimiting("auth")]
+    [HttpPost, ValidateAntiForgeryToken]
+    public async Task<IActionResult> ResendConfirmationCode()
+    {
+        var user = await LoadPendingConfirmUserAsync();
+        if (user is null)
+        {
+            TempData.Remove("PendingConfirmUserId");
+            return RedirectToAction(nameof(Login));
+        }
+        if (user.EmailConfirmed)
+        {
+            TempData.Remove("PendingConfirmUserId");
+            TempData["Success"] = "Your email is already confirmed. You can log in.";
+            return RedirectToAction(nameof(Login));
+        }
+
+        var issue = await _otp.IssueAsync(user, "confirm");
+        if (issue == OtpIssueResult.Sent)
+            TempData["Success"] = $"We sent a new code to {user.Email}.";
+        else
+            TempData["Error"] = issue == OtpIssueResult.Throttled
+                ? "Please wait a minute before asking for another code."
+                : "We could not send the email. Check the SMTP settings and try again.";
+
+        TempData.Keep("PendingConfirmUserId");
+        return RedirectToAction(nameof(ConfirmEmail));
+    }
+
+    /* ---------------- Password reset by code ---------------- */
+
+    [EnableRateLimiting("auth")]
+    [HttpGet]
 public IActionResult ForgotPassword() => View();
 
-[EnableRateLimiting("auth")]
-[HttpPost, ValidateAntiForgeryToken]
+    [EnableRateLimiting("auth")]
+    [HttpPost, ValidateAntiForgeryToken]
 public async Task<IActionResult> ForgotPassword(string email)
     {
         var user = await _auth.FindByEmailAsync(email);
-        if (user is not null)
-        {
-            user.PasswordResetToken = Guid.NewGuid().ToString("N");
-            user.PasswordResetExpiresAt = DateTime.UtcNow.AddHours(1);
-            await _auth.SaveUserAsync(user);
-            // DEV-ONLY: show the reset link since there's no SMTP configured.
-            // In production this would be emailed instead.
-            TempData["DevResetLink"] = Url.Action("ResetPassword", "Home",
-                new { token = user.PasswordResetToken }, Request.Scheme);
-        }
-        TempData["Success"] = "If that email exists, a reset link was sent.";
-        return RedirectToAction(nameof(Login));
+        if (user is not null && user.IsActive)
+            await _otp.IssueAsync(user, "reset");
+        TempData["Success"] = "If that email exists, a reset code was sent.";
+        return RedirectToAction(nameof(ResetPasswordWithCode), new { email });
     }
 
-[HttpGet]
-public async Task<IActionResult> ResetPassword(string token)
-    {
-        var user = await _auth.FindByResetTokenAsync(token);
-        if (user is null) return NotFound();
-        return View(new ResetPasswordViewModel { Token = token });
-    }
+    [EnableRateLimiting("auth")]
+    [HttpGet]
+    public IActionResult ResetPasswordWithCode(string? email)
+        => View(new ResetWithCodeViewModel { Email = email ?? string.Empty });
 
-[EnableRateLimiting("auth")]
-[HttpPost, ValidateAntiForgeryToken]
-public async Task<IActionResult> ResetPassword(ResetPasswordViewModel m)
+    [EnableRateLimiting("auth")]
+    [HttpPost, ValidateAntiForgeryToken]
+    public async Task<IActionResult> ResetPasswordWithCode(ResetWithCodeViewModel m)
     {
         if (!ModelState.IsValid) return View(m);
-        var user = await _auth.FindByResetTokenAsync(m.Token);
+
+        var user = await _auth.FindByEmailAsync(m.Email);
         if (user is null)
         {
-            ModelState.AddModelError(string.Empty, "Invalid or expired reset link.");
+            ModelState.AddModelError(string.Empty, "If that email exists, a reset code was sent.");
             return View(m);
         }
-        user.PasswordHash = BLL.Services.PasswordHasher.Hash(m.Password);
-        user.PasswordResetToken = null;
-        user.PasswordResetExpiresAt = null;
-        await _auth.SaveUserAsync(user);
+
+        var verify = await _otp.VerifyAsync(user, "reset", m.Code);
+        if (verify != OtpVerifyResult.Valid)
+        {
+            ModelState.AddModelError(string.Empty, verify switch
+            {
+                OtpVerifyResult.Expired => "That code has expired. Request a new one.",
+                OtpVerifyResult.Invalid => "That code is not correct.",
+                OtpVerifyResult.TooManyAttempts => "Too many attempts. Request a new code.",
+                _ => "There is no active code. Request a new one.",
+            });
+            return View(m);
+        }
+
+        var identityToken = await _userManager.GeneratePasswordResetTokenAsync(user);
+        var resetResult = await _userManager.ResetPasswordAsync(user, identityToken, m.NewPassword);
+        if (!resetResult.Succeeded)
+        {
+            foreach (var e in resetResult.Errors) ModelState.AddModelError("", e.Description);
+            return View(m);
+        }
+
         TempData["Success"] = "Password reset — please log in.";
         return RedirectToAction(nameof(Login));
     }
 
-[HttpGet]
-public async Task<IActionResult> VerifyEmail(string token)
+    [EnableRateLimiting("auth")]
+    [HttpPost, ValidateAntiForgeryToken]
+    public async Task<IActionResult> ResendResetCode(string email)
     {
-        var user = await _auth.FindByEmailVerificationTokenAsync(token);
-        if (user is not null && user.EmailVerifiedAt is null)
+        if (!string.IsNullOrWhiteSpace(email))
         {
-            user.EmailVerifiedAt = DateTime.UtcNow;
-            user.IsVerified = true;
-            await _auth.SaveUserAsync(user);
-            TempData["Success"] = "Email verified!";
+            var user = await _auth.FindByEmailAsync(email);
+            if (user is not null && user.IsActive)
+                await _otp.IssueAsync(user, "reset");
         }
-        return RedirectToAction(nameof(Login));
+
+        TempData["Success"] = "If that email exists, a new reset code was sent.";
+        return RedirectToAction(nameof(ResetPasswordWithCode), new { email });
     }
 
 [Authorize]
 [HttpPost, ValidateAntiForgeryToken]
 public async Task<IActionResult> Logout()
     {
-        await HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+        await _signInManager.SignOutAsync();
+        TempData.Clear();
         return RedirectToAction(nameof(Login));
     }
-
-private string AttemptKey(string email) => $"login-attempts:{email.ToLowerInvariant()}";
-
-private bool IsLockedOut(string email)
-    {
-        var key = AttemptKey(email);
-        return _cache.TryGetValue(key, out int attempts) && attempts >= MaxAttempts;
-    }
-
-private void RecordFailure(string email)
-    {
-        var key = AttemptKey(email);
-        var attempts = _cache.TryGetValue(key, out int a) ? a + 1 : 1;
-        _cache.Set(key, attempts, LockoutDuration);
-    }
-
-private void ClearAttempts(string email) => _cache.Remove(AttemptKey(email));
 }

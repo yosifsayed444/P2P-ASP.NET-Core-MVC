@@ -34,7 +34,7 @@ GO
 
 CREATE TABLE dbo.Roles (
     RoleId      INT IDENTITY(1,1) PRIMARY KEY,
-    Name        NVARCHAR(50) NOT NULL UNIQUE               -- Member, Librarian, Technician, Admin
+    Name        NVARCHAR(50) NOT NULL UNIQUE               -- Member, Librarian, Admin
 );
 GO
 

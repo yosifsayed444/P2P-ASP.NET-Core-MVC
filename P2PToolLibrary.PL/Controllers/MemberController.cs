@@ -27,6 +27,7 @@ public class MemberController : Controller
     private readonly IDamageReportService _damageReports;
     private readonly IClaimService _claims;
     private readonly ILibrarianService _librarian;
+    private readonly IAdminService _admin;
 
     public MemberController(ILibrarianService librarian, IDisputeService disputes,
         IReservationService reservations, IPromoCodeService promos,
@@ -34,7 +35,7 @@ public class MemberController : Controller
         IReviewService reviews, IUserService users,
         IToolService tools, IToolDocumentService toolDocs,
         ICategoryService categories, IZoneService zones,
-        IDamageReportService damageReports, IClaimService claims)
+        IDamageReportService damageReports, IClaimService claims, IAdminService admin)
     {
         _disputes = disputes;
         _reservations = reservations;
@@ -50,6 +51,7 @@ public class MemberController : Controller
         _damageReports = damageReports;
         _claims = claims;
         _librarian = librarian;
+        _admin = admin;
     }
 
 private int CurrentUserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -85,6 +87,7 @@ private async Task LoadToolFormData()
         ViewBag.Categories = new SelectList(await _categories.GetAllAsync(), "CategoryId", "Name");
         ViewBag.Zones = new SelectList(await _zones.GetAllAsync(), "ZoneId", "Name");
         ViewBag.Conditions = new SelectList(new[] { "Excellent", "Good", "Fair" });
+        ViewBag.DepositPercentage = (await _admin.GetSettingsAsync()).DefaultDepositPercentage;
     }
 
     /* ---------------- My Bookings ---------------- */
@@ -212,11 +215,29 @@ public async Task<IActionResult> Profile()
 public async Task<IActionResult> Profile(ProfileViewModel m, IFormFile? kycIdPhoto, IFormFile? kycSelfie, IFormFile? kycIdBackPhoto, string? kycNationalId)
     {
         var uid = CurrentUserId;
-        if (await _users.GetProfileAsync(uid) is null) return Forbid();
+        var currentUser = await _users.GetProfileAsync(uid);
+        if (currentUser is null) return Forbid();
         if (!ModelState.IsValid)
         {
             ViewBag.Zones = new SelectList(await _zones.GetAllAsync(), "ZoneId", "Name", m.ZoneId);
             return View(m);
+        }
+
+        // Zone first, then KYC: the librarian's KYC review is scoped by the member's zone, so documents are
+        // only accepted once the member has a zone. The zone may be chosen in this same form.
+        var submittingKyc = kycIdPhoto is { Length: > 0 } || kycIdBackPhoto is { Length: > 0 }
+            || kycSelfie is { Length: > 0 } || !string.IsNullOrWhiteSpace(kycNationalId);
+        if (submittingKyc && (m.ZoneId ?? currentUser.ZoneId) is null)
+        {
+            TempData["Error"] = "Choose your zone first and save it. KYC documents cannot be submitted until your zone is set.";
+            return RedirectToAction(nameof(Profile));
+        }
+
+        if (!string.IsNullOrWhiteSpace(kycNationalId)
+            && !(kycNationalId.Length == 14 && (kycNationalId[0] == '2' || kycNationalId[0] == '3') && kycNationalId.All(char.IsDigit)))
+        {
+            TempData["Error"] = "National ID must be 14 digits starting with 2 or 3.";
+            return RedirectToAction(nameof(Profile));
         }
 
         // KYC document uploads
@@ -258,20 +279,6 @@ public async Task<IActionResult> Ratings()
         var uid = CurrentUserId;
         ViewBag.Received = await _reviews.GetReceivedAsync(CurrentUserId);
         ViewBag.Given = await _reviews.GetGivenAsync(CurrentUserId);
-        return View();
-    }
-
-    /* ---------------- Referrals ---------------- */
-
-public async Task<IActionResult> Referral()
-    {
-        var uid = CurrentUserId;
-        var me = await _users.GetProfileAsync(uid);
-        ViewBag.Code = me?.ReferralCode;
-        var refs = await _users.GetReferralListAsync(uid);
-        ViewBag.TotalEarned = refs.Sum(r => r.CreditAmount);
-        ViewBag.CompletedCount = refs.Count(r => r.Status == ReferralStatusEnum.Completed);
-        ViewBag.Referrals = refs;
         return View();
     }
 
@@ -370,7 +377,7 @@ public async Task<IActionResult> BookTool(int toolId, DateTime pickupDate, DateT
             "KYC_REQUIRED" => RedirectWithError(back, "You must complete KYC verification before booking tools."),
             "FROZEN" => RedirectWithError(back, "Your account is frozen — you cannot create new bookings."),
             "SUSPENDED" => RedirectWithError(back, "Your account is suspended — you cannot create new bookings."),
-            "START_IN_PAST" => RedirectWithError(back, "The pickup date must be in the future."),
+            "START_IN_PAST" => RedirectWithError(back, "The pickup date cannot be in the past."),
             "RACE" => RedirectWithError(back, "These dates were just taken by another booking. Please choose different dates."),
             _ => RedirectWithError(back, "Could not create the booking."),
         };
@@ -557,9 +564,9 @@ public async Task<IActionResult> InspectReturn(int id, bool intact, string? note
     }
 
 [HttpPost, ValidateAntiForgeryToken]
-public async Task<IActionResult> ScanHandover(int handoverId, string qrCode, int bookingId)
+public async Task<IActionResult> ScanHandover(int handoverId, string qrCode, int bookingId, IFormFile? photo)
     {
-        var (ok, err) = await _librarian.PartyScanHandoverAsync(handoverId, qrCode, CurrentUserId);
+        var (ok, err) = await _librarian.PartyScanHandoverAsync(handoverId, qrCode, CurrentUserId, photo);
         TempData[ok ? "Success" : "Error"] = ok ? "Handover verified."
             : err switch
             {
@@ -685,8 +692,9 @@ public async Task<IActionResult> OpenDispute(DisputeFormViewModel m)
             return View(m);
         }
 
+        var photoUrl = await SaveDamagePhoto(m.Photo);
         var dispute = await _disputes.OpenDisputeAsync(
-            m.BookingId, uid, m.Type, m.Description.Trim());
+            m.BookingId, uid, m.Type, m.Description.Trim(), damagePhotoUrl: photoUrl);
 
         TempData["Success"] = $"Dispute #{dispute.DisputeId} opened — a librarian will review it.";
         return RedirectToAction(nameof(MyDisputes));
@@ -776,7 +784,14 @@ public async Task<IActionResult> Send(Guid id, string body)
         if (!await _messages.IsParticipantAsync(id, CurrentUserId))
             return await _messages.ConversationExistsAsync(id) ? Forbid() : NotFound();
         if (string.IsNullOrWhiteSpace(body)) return RedirectToAction(nameof(Conversation), new { id });
-        await _messages.SendMessageAsync(id, CurrentUserId, User.Identity?.Name ?? "Member", body);
+        try
+        {
+            await _messages.SendMessageAsync(id, CurrentUserId, User.Identity?.Name ?? "Member", body);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return Forbid();
+        }
         return RedirectToAction(nameof(Conversation), new { id });
     }
 }

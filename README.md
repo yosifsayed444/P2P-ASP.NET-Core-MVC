@@ -7,7 +7,6 @@ A peer-to-peer tool-rental platform built with **ASP.NET Core MVC (.NET 10)**, *
 - `P2PToolLibrary.PL/` — MVC web app, controllers, Razor views, static assets, startup configuration.
 - `P2PToolLibrary.BLL/` — business logic, services, view models, SignalR hub, background jobs.
 - `P2PToolLibrary.DAL/` — EF Core entities, configurations, repositories, and migrations.
-- `tests/Core.Tests/` — automated unit tests.
 - `database/schema.sql` — reference SQL schema; migrations are the startup database source of truth.
 
 ## Requirements
@@ -43,16 +42,31 @@ Or double-click `start.bat` on Windows.
 |---|---|---|
 | Member | `test@example.com` | `NewPass@123` |
 | Librarian | `librarian@toolshare.local` | `Lib@12345` |
-| Technician | `tech@toolshare.local` | `Tech@12345` |
 | Admin | `admin@toolshare.local` | `Lib@12345` |
 
 Demo accounts are created only in the Development environment. Passwords use the same PBKDF2-SHA256 format verified by the application's login service. Change or remove these credentials before any production deployment.
 
+## Email configuration (SMTP)
+
+Account confirmation and password reset send a 6-digit code by email via `System.Net.Mail`. Email is **disabled by default** (`Email:Enabled=false`); with it off, registration still works but shows "we could not send the code" and no email is sent. In Development the code is always written to the console log as a `DEV OTP` warning so the demo works without SMTP.
+
+To enable real SMTP for local development, use user-secrets (never commit the password):
+
+```bash
+dotnet user-secrets init --project P2PToolLibrary.PL
+dotnet user-secrets set "Email:Enabled" "true" --project P2PToolLibrary.PL
+dotnet user-secrets set "Email:Host" "smtp.gmail.com" --project P2PToolLibrary.PL
+dotnet user-secrets set "Email:Port" "587" --project P2PToolLibrary.PL
+dotnet user-secrets set "Email:UserName" "you@gmail.com" --project P2PToolLibrary.PL
+dotnet user-secrets set "Email:Password" "<app password>" --project P2PToolLibrary.PL
+dotnet user-secrets set "Email:FromAddress" "you@gmail.com" --project P2PToolLibrary.PL
+```
+
+`Email:FromName` defaults to "P2P Tool Library". For Gmail, use an App Password, not the account password.
+
 ## Health check and tests
 
 - Open `/health` to check application-to-database connectivity.
-- Run automated tests with `dotnet test P2PToolLibrary.slnx`.
-- `regression.ps1` contains the route regression script; run it after the web app starts.
 
 ## Notes
 

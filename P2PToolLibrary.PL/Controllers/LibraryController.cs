@@ -1,3 +1,4 @@
+// CHANGED: governance decisions (tool approve/reject, dispute, KYC, claim, suspension) now write audit log rows.
 using System.Security.Claims;
 using BLL.Interfaces;
 using DAL.Models.Entities;
@@ -6,7 +7,7 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace PL.Controllers;
 
-[Authorize(Roles = "Librarian,Admin")]
+[Authorize(Roles = "Librarian")]
 public class LibraryController : Controller
 {
     private readonly ILibrarianService _librarian;
@@ -15,9 +16,10 @@ public class LibraryController : Controller
     private readonly IReservationService _reservations;
     private readonly IZoneService _zones;
     private readonly IReviewService _reviews;
+    private readonly IAuditService _audit;
 
     public LibraryController(ILibrarianService librarian, IUserService users, IToolService tools,
-        IReservationService reservations, IZoneService zones, IReviewService reviews)
+        IReservationService reservations, IZoneService zones, IReviewService reviews, IAuditService audit)
     {
         _librarian = librarian;
         _users = users;
@@ -25,6 +27,7 @@ public class LibraryController : Controller
         _reservations = reservations;
         _zones = zones;
         _reviews = reviews;
+        _audit = audit;
     }
 
     private int CurrentUserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -39,7 +42,6 @@ public class LibraryController : Controller
         ViewBag.PendingAudits = d.PendingAudits;
         ViewBag.PendingTools = d.PendingTools;
         ViewBag.PendingKyc = d.PendingKyc;
-        ViewBag.TodayHandovers = d.TodayHandovers;
         ViewBag.OpenLateReturns = d.OpenLateReturns;
         ViewBag.MyTasks = d.MyTasks;
         ViewBag.RecentDisputes = d.RecentDisputes;
@@ -87,43 +89,10 @@ public class LibraryController : Controller
             return RedirectToAction(nameof(Disputes));
         }
         await _librarian.ResolveDisputeAsync(id, parsed, notes, refundAmount);
+        await _audit.LogAsync(CurrentUserId, "Resolve", "Dispute", id,
+            $"resolution={parsed}; refund={refundAmount?.ToString() ?? "none"}");
         TempData["Success"] = "Dispute resolved.";
-        return RedirectToAction(nameof(Disputes));
-    }
-
-    /* ---------------- Handovers ---------------- */
-
-    public async Task<IActionResult> Handovers()
-    {
-        ViewBag.Handovers = await _librarian.GetHandoversAsync();
-        return View();
-    }
-
-    [HttpPost, ValidateAntiForgeryToken]
-    public async Task<IActionResult> VerifyHandover(int id, string qrCode,
-        bool matchesListing, bool accessories, bool noDamage, bool bothPresent,
-        IFormFile? pickupPhoto, IFormFile? returnPhoto)
-    {
-        var staffId = CurrentUserId;
-        var (ok, err) = await _librarian.VerifyHandoverAsync(id, qrCode,
-            matchesListing, accessories, noDamage, bothPresent, pickupPhoto, returnPhoto);
-        if (ok)
-        {
-            await _librarian.StampHandoverVerifierAsync(id, staffId);
-            TempData["Success"] = "Handover verified.";
-        }
-        else
-        {
-            TempData["Error"] = err switch
-            {
-                "QR_MISMATCH" => "QR code does not match this handover.",
-                "PHOTO_REQUIRED" => "A photo for this handover type is required to verify.",
-                "BOTH_PRESENT_REQUIRED" => "Both parties must be present to verify a handover.",
-                "CHECKLIST_INCOMPLETE" => "Complete the full checklist — report issues via damage report instead of verifying.",
-                _ => "Handover not found.",
-            };
-        }
-        return RedirectToAction(nameof(Handovers));
+        return RedirectToAction(nameof(DisputeDetails), new { id });
     }
 
     /* ---------------- Insurance Claims ---------------- */
@@ -140,6 +109,8 @@ public class LibraryController : Controller
     public async Task<IActionResult> ReviewClaim(int id, bool approve, string? notes, decimal? payout)
     {
         await _librarian.ReviewClaimAsync(id, approve, notes, payout);
+        await _audit.LogAsync(CurrentUserId, approve ? "Approve" : "Reject",
+            "Claim", id, $"payout={payout?.ToString() ?? "none"}");
         TempData["Success"] = "Claim reviewed.";
         return RedirectToAction(nameof(Claims));
     }
@@ -175,7 +146,12 @@ public class LibraryController : Controller
     {
         var err = await _users.SuspendUserAsync(userId, reason, description, days, CurrentUserId);
         if (err == "SELF") TempData["Error"] = "You cannot suspend yourself.";
-        else TempData["Success"] = "User suspended.";
+        else
+        {
+            await _audit.LogAsync(CurrentUserId, "Suspension", "User", userId,
+                $"reason={reason}; days={days?.ToString() ?? "indefinite"}");
+            TempData["Success"] = "User suspended.";
+        }
         return RedirectToAction(nameof(Blacklist));
     }
 
@@ -200,6 +176,8 @@ public class LibraryController : Controller
     public async Task<IActionResult> ApproveTool(int id)
     {
         await _tools.ApproveToolAsync(id);
+        await _audit.LogAsync(CurrentUserId, "Approve", "Tool", id,
+            "librarian approved tool listing");
         return RedirectToAction(nameof(Tools));
     }
 
@@ -207,6 +185,8 @@ public class LibraryController : Controller
     public async Task<IActionResult> RejectTool(int id)
     {
         await _tools.RejectToolAsync(id);
+        await _audit.LogAsync(CurrentUserId, "Reject", "Tool", id,
+            "librarian rejected tool listing");
         return RedirectToAction(nameof(Tools));
     }
 
@@ -216,7 +196,7 @@ public class LibraryController : Controller
     {
         ViewBag.Kyc = kyc;
         ViewBag.Users = await _users.GetUsersForKycAsync(kyc);
-        ViewBag.KycStatuses = new[] { "Pending", "Verified", "Rejected" };
+        ViewBag.KycStatuses = new[] { "NotVerified", "Pending", "Approved", "Rejected" };
         return View();
     }
 
@@ -224,7 +204,22 @@ public class LibraryController : Controller
     public async Task<IActionResult> ReviewKyc(int id, bool approve)
     {
         await _users.ReviewKycAsync(id, approve, CurrentUserId);
+        await _audit.LogAsync(CurrentUserId, approve ? "KycApprove" : "KycReject",
+            "User", id, approve ? "KYC approved" : "KYC rejected");
         return RedirectToAction(nameof(Users));
+    }
+
+    public async Task<IActionResult> KycReview(int userId)
+    {
+        var user = await _users.GetProfileAsync(userId);
+        if (user is null) return NotFound();
+        var uid = CurrentUserId;
+        var isAdmin = IsAdmin;
+        ViewBag.User = user;
+        ViewBag.HasId = (await _users.GetKycImageAsync(userId, "id", uid, isAdmin)).Ok;
+        ViewBag.HasBack = (await _users.GetKycImageAsync(userId, "back", uid, isAdmin)).Ok;
+        ViewBag.HasSelfie = (await _users.GetKycImageAsync(userId, "selfie", uid, isAdmin)).Ok;
+        return View();
     }
 
     /// <summary>Serves a private KYC image — only the assigned zone librarian or admin.</summary>
@@ -242,7 +237,7 @@ public class LibraryController : Controller
     {
         ViewBag.Status = status;
         ViewBag.Bookings = await _reservations.GetAllBookingsAsync(status);
-        ViewBag.Statuses = new[] { "Pending", "Confirmed", "WaitingHandover", "Active", "Completed", "Cancelled", "Disputed" };
+        ViewBag.Statuses = new[] { "Pending", "Approved", "Paid", "Active", "Returned", "Completed", "Rejected", "Cancelled", "Expired", "Disputed" };
         return View();
     }
 
